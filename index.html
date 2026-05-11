@@ -1,0 +1,497 @@
+﻿<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <title>어버이날 카네이션</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #fff0f4; }
+        canvas { display: block; }
+        #status {
+            position: absolute; top: 10px; left: 10px;
+            background: rgba(0,0,0,0.72); color: #fff;
+            padding: 7px 14px; font-family: sans-serif; font-size: 13px;
+            border-radius: 6px; z-index: 100;
+        }
+        #status.error { background: rgba(170,0,0,0.9); }
+        #guide {
+            position: absolute; top: 10px; right: 10px;
+            background: rgba(0,0,0,0.65); color: #fff;
+            padding: 8px 14px; font-family: sans-serif; font-size: 12px;
+            border-radius: 6px; z-index: 100; line-height: 1.9;
+        }
+        #hud {
+            position: absolute; bottom: 220px; right: 20px;
+            background: rgba(0,0,0,0.6); color: #fff;
+            padding: 8px 14px; font-family: monospace; font-size: 12px;
+            border-radius: 6px; z-index: 100; line-height: 1.8;
+        }
+    </style>
+</head>
+<body>
+<div id="status">페이지 로딩 중...</div>
+<div id="guide">
+    ✋ 왼손 — 엄지+검지 → 확대/축소<br>
+    🤚 오른손 — 주먹↔보 → 개화<br>
+    ✍️ [Shift] + 오른손 검지 → 글씨쓰기<br>
+    ⌨️ [Space] → 글씨 지우기<br>
+    🖱️ 클릭 → 수채화 효과
+</div>
+<div id="hud">
+    왼손: <span id="h-left">미감지</span><br>
+    오른손: <span id="h-right">미감지</span><br>
+    줌: <span id="h-zoom">1.00</span>x<br>
+    개화: <span id="h-bloom">0</span>%<br>
+    쓰기: <span id="h-pen">대기</span>
+</div>
+
+<script>
+    var _statusEl = document.getElementById('status');
+    function setStatus(msg, isErr) {
+        _statusEl.innerText = msg;
+        _statusEl.className = isErr ? 'error' : '';
+    }
+    window.onerror = function(msg, src, line) {
+        setStatus('JS 오류: ' + msg + ' (line ' + line + ')', true);
+    }
+    setStatus('CDN 스크립트 로딩 중...');
+</script>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands"
+    onerror="setStatus('오류: MediaPipe Hands CDN 실패', true)"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils"
+    onerror="setStatus('오류: Camera Utils CDN 실패', true)"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.4.0/p5.js"
+    onerror="setStatus('오류: p5.js CDN 실패', true)"></script>
+
+<script>
+setStatus('스크립트 로드됨. 카메라 대기 중...');
+
+// ── Core state ───────────────────────────────────────────────────────────────
+var videoElement;
+var zoomScale   = 1.0, targetZoom  = 1.0;
+var bloomAmount = 0.0, targetBloom = 0.0;
+var leftDetected = false, rightDetected = false;
+
+// n=petal count, len=length, w=width, s/e=bloom range, ruffle=fringe count
+// r1/g1/b1=base(shadow), r2/g2/b2=mid, r3/g3/b3=tip(highlight)
+var LAYERS = [
+    { n:11, len:60, w:31, s:0.00, e:0.57, ruffle:7,
+      r1:148,g1:15,b1:39,  r2:190,g2:35,b2:61,  r3:226,g3:63,b3:90  },
+    { n:9,  len:47, w:25, s:0.13, e:0.70, ruffle:6,
+      r1:157,g1:21,b1:45,  r2:197,g2:41,b2:66,  r3:230,g3:69,b3:96  },
+    { n:8,  len:35, w:19, s:0.29, e:0.83, ruffle:6,
+      r1:164,g1:26,b1:51,  r2:204,g2:46,b2:71,  r3:233,g3:74,b3:100 },
+    { n:7,  len:22, w:13, s:0.50, e:1.00, ruffle:5,
+      r1:143,g1:12,b1:36,  r2:183,g2:31,b2:55,  r3:215,g3:57,b3:81  },
+];
+
+// ── Handwriting ──────────────────────────────────────────────────────────────
+var strokes       = [];
+var currentStroke = null;
+var isPenDown     = false;
+var penVisible    = false;
+var penSX = null, penSY = null;
+
+document.addEventListener('keydown', function(e) {
+    if (e.key === 'Shift' && !isPenDown) {
+        isPenDown     = true;
+        currentStroke = [];
+        strokes.push(currentStroke); // push reference — points added in-place
+    }
+    if (e.code === 'Space') {
+        strokes = [];
+        currentStroke = isPenDown ? [] : null;
+        if (isPenDown) strokes.push(currentStroke);
+        e.preventDefault();
+    }
+});
+document.addEventListener('keyup', function(e) {
+    if (e.key === 'Shift') {
+        isPenDown     = false;
+        currentStroke = null;
+    }
+});
+
+// ── Watercolor click effect ──────────────────────────────────────────────────
+var watercolorBlobs = [];
+var waterRipples    = [];
+
+var PASTEL = [
+    [255, 182, 210],  // pink
+    [200, 180, 255],  // lavender
+    [255, 218, 195],  // peach
+    [182, 235, 228],  // mint
+    [240, 200, 255],  // lilac
+    [255, 225, 200],  // apricot
+    [220, 205, 242],  // periwinkle
+];
+
+function WatercolorBlob(x, y) {
+    this.x = x; this.y = y;
+    this.radius    = random(5, 20);
+    this.targetR   = random(50, 165);
+    this.life      = 1.0;
+    this.decay     = random(0.004, 0.009);
+    this.baseAlpha = random(35, 65);
+    this.blurPx    = floor(random(12, 26));
+    var c = PASTEL[floor(random(PASTEL.length))];
+    this.r = c[0]; this.g = c[1]; this.b = c[2];
+    this.pts     = floor(random(9, 14));
+    this.distort = [];
+    for (var i = 0; i < this.pts; i++) this.distort.push(random(0.65, 1.35));
+}
+WatercolorBlob.prototype.update = function() {
+    this.radius += (this.targetR - this.radius) * 0.05;
+    this.life   -= this.decay;
+};
+WatercolorBlob.prototype.draw = function() {
+    var a = this.baseAlpha * this.life * this.life;
+    if (a < 1) return;
+    push();
+    translate(this.x, this.y);
+    drawingContext.save();
+    drawingContext.filter = 'blur(' + this.blurPx + 'px)';
+    noStroke();
+    fill(this.r, this.g, this.b, a);
+    beginShape();
+    for (var i = 0; i < this.pts; i++) {
+        var ang = (TWO_PI / this.pts) * i;
+        vertex(cos(ang) * this.radius * this.distort[i],
+               sin(ang) * this.radius * this.distort[i]);
+    }
+    endShape(CLOSE);
+    drawingContext.restore();
+    pop();
+};
+WatercolorBlob.prototype.isDead = function() { return this.life <= 0; };
+
+function WaterRipple(x, y, delay) {
+    this.x = x; this.y = y;
+    this.delay  = delay || 0;
+    this.radius = 0;
+    this.maxR   = random(80, 220);
+    this.life   = 1.0;
+    this.decay  = random(0.007, 0.015);
+    this.going  = false;
+    var c = PASTEL[floor(random(PASTEL.length))];
+    this.r = c[0]; this.g = c[1]; this.b = c[2];
+}
+WaterRipple.prototype.update = function() {
+    if (this.delay > 0) { this.delay--; return; }
+    this.going   = true;
+    this.radius += (this.maxR - this.radius) * 0.06;
+    this.life   -= this.decay;
+};
+WaterRipple.prototype.draw = function() {
+    if (!this.going) return;
+    var a = 130 * this.life;
+    if (a < 1) return;
+    push();
+    noFill();
+    stroke(this.r, this.g, this.b, a);
+    strokeWeight(max(0.5, 1.5 * this.life));
+    ellipse(this.x, this.y, this.radius * 2, this.radius * 2);
+    pop();
+};
+WaterRipple.prototype.isDead = function() { return this.going && this.life <= 0; };
+
+// ── p5.js setup ──────────────────────────────────────────────────────────────
+function setup() {
+    setStatus('카메라 권한 요청 중...');
+    createCanvas(windowWidth, windowHeight);
+
+    videoElement = document.createElement('video');
+    videoElement.setAttribute('autoplay', '');
+    videoElement.setAttribute('muted', '');
+    videoElement.setAttribute('playsinline', '');
+    videoElement.style.display = 'none';
+    document.body.appendChild(videoElement);
+
+    var hands = new Hands({
+        locateFile: function(f) {
+            return 'https://cdn.jsdelivr.net/npm/@mediapipe/hands/' + f;
+        }
+    });
+    hands.setOptions({ maxNumHands:2, modelComplexity:1,
+        minDetectionConfidence:0.5, minTrackingConfidence:0.5 });
+
+    hands.onResults(function(results) {
+        setStatus('손을 보여주세요!');
+        leftDetected = false; rightDetected = false;
+        penVisible   = false;
+
+        if (!results.multiHandLandmarks) {
+            penSX = null; penSY = null; return;
+        }
+
+        results.multiHandedness.forEach(function(hand, i) {
+            var lm    = results.multiHandLandmarks[i];
+            var label = hand.label;
+            // MediaPipe "Right" = camera-right = user's LEFT hand (zoom)
+            // MediaPipe "Left"  = camera-left  = user's RIGHT hand (bloom + pen)
+
+            if (label === 'Right') {
+                leftDetected = true;
+                var hs = d2(lm[0], lm[9]);
+                if (hs > 0) {
+                    var norm = d2(lm[4], lm[8]) / hs;
+                    targetZoom = Math.min(3.0, Math.max(0.3,
+                        map(norm, 0.15, 1.0, 0.3, 3.0)));
+                }
+            } else {
+                rightDetected = true;
+                var hs = d2(lm[0], lm[9]);
+
+                // Bloom: only when not in pen mode (SHIFT not held)
+                if (hs > 0 && !isPenDown) {
+                    var avg = (d2(lm[8],lm[0]) + d2(lm[12],lm[0]) +
+                               d2(lm[16],lm[0]) + d2(lm[20],lm[0])) / 4;
+                    targetBloom = Math.min(1, Math.max(0,
+                        map(avg / hs, 1.2, 2.2, 0, 1)));
+                }
+
+                // Smoothed index-finger position (mirror x so it feels natural)
+                penVisible = true;
+                var rawX = (1 - lm[8].x) * width;
+                var rawY = lm[8].y * height;
+                if (penSX === null) {
+                    penSX = rawX; penSY = rawY;
+                } else {
+                    penSX += (rawX - penSX) * 0.45;
+                    penSY += (rawY - penSY) * 0.45;
+                }
+
+                if (isPenDown && currentStroke !== null) {
+                    currentStroke.push({ x: penSX, y: penSY });
+                }
+            }
+        });
+
+        if (!penVisible) { penSX = null; penSY = null; }
+    });
+
+    var camera = new Camera(videoElement, {
+        onFrame: async function() { await hands.send({ image: videoElement }); },
+        width: 640, height: 480
+    });
+    camera.start()
+        .then(function()  { setStatus('카메라 연결됨 — 손을 보여주세요'); })
+        .catch(function(e){ setStatus('카메라 오류: ' + e.message, true); });
+}
+
+// ── mousePressed ─────────────────────────────────────────────────────────────
+function mousePressed() {
+    for (var i = 0; i < 8; i++)
+        watercolorBlobs.push(new WatercolorBlob(mouseX, mouseY));
+    for (var i = 0; i < 5; i++)
+        waterRipples.push(new WaterRipple(mouseX, mouseY, i * 8));
+}
+
+// ── draw ─────────────────────────────────────────────────────────────────────
+function draw() {
+    zoomScale   = lerp(zoomScale,   targetZoom,  0.08);
+    bloomAmount = lerp(bloomAmount, targetBloom, 0.07);
+
+    var bgG = lerp(242, 225, bloomAmount);
+    var bgB = lerp(248, 232, bloomAmount);
+    background(255, bgG, bgB);
+
+    // Watercolor click effects — behind flower
+    for (var i = watercolorBlobs.length - 1; i >= 0; i--) {
+        watercolorBlobs[i].update();
+        watercolorBlobs[i].draw();
+        if (watercolorBlobs[i].isDead()) watercolorBlobs.splice(i, 1);
+    }
+    for (var i = waterRipples.length - 1; i >= 0; i--) {
+        waterRipples[i].update();
+        waterRipples[i].draw();
+        if (waterRipples[i].isDead()) waterRipples.splice(i, 1);
+    }
+
+    // Flower
+    push();
+    translate(width / 2, height / 2 + 80);
+    scale(zoomScale);
+    drawCarnation(bloomAmount);
+    pop();
+
+    // Handwriting strokes + cursor — on top of flower
+    drawStrokes();
+
+    // Webcam preview
+    var cW = 240, cH = 180;
+    var cX = width - cW - 20, cY = height - cH - 20;
+    fill(0); noStroke();
+    rect(cX-2, cY-2, cW+4, cH+4);
+    if (videoElement && videoElement.readyState >= 2) {
+        drawingContext.save();
+        drawingContext.translate(cX + cW, cY);
+        drawingContext.scale(-1, 1);
+        drawingContext.drawImage(videoElement, 0, 0, cW, cH);
+        drawingContext.restore();
+    }
+
+    document.getElementById('h-left').innerText  = leftDetected  ? '감지됨' : '미감지';
+    document.getElementById('h-right').innerText = rightDetected ? '감지됨' : '미감지';
+    document.getElementById('h-zoom').innerText  = zoomScale.toFixed(2);
+    document.getElementById('h-bloom').innerText = Math.round(bloomAmount * 100);
+    document.getElementById('h-pen').innerText   = isPenDown ? '✍️ 활성' : '대기';
+}
+
+// ── drawStrokes ───────────────────────────────────────────────────────────────
+function drawStrokes() {
+    // Render all completed + in-progress strokes via direct canvas API
+    drawingContext.save();
+    drawingContext.lineCap    = 'round';
+    drawingContext.lineJoin   = 'round';
+    drawingContext.lineWidth  = 5;
+    drawingContext.strokeStyle = 'rgba(150, 18, 52, 0.88)';
+    drawingContext.shadowColor = 'rgba(255, 100, 150, 0.5)';
+    drawingContext.shadowBlur  = 12;
+
+    for (var i = 0; i < strokes.length; i++) {
+        var s = strokes[i];
+        if (s.length < 2) continue;
+        drawingContext.beginPath();
+        drawingContext.moveTo(s[0].x, s[0].y);
+        for (var j = 1; j < s.length; j++) {
+            drawingContext.lineTo(s[j].x, s[j].y);
+        }
+        drawingContext.stroke();
+    }
+
+    drawingContext.restore();
+
+    // Finger cursor
+    if (penVisible && penSX !== null) {
+        push();
+        noStroke();
+        if (isPenDown) {
+            fill(150, 18, 52, 220);
+            ellipse(penSX, penSY, 10, 10);
+            noFill();
+            stroke(255, 120, 160, 180);
+            strokeWeight(2);
+            ellipse(penSX, penSY, 24, 24);
+        } else {
+            fill(150, 18, 52, 80);
+            ellipse(penSX, penSY, 14, 14);
+            noFill();
+            stroke(200, 80, 120, 70);
+            strokeWeight(1.5);
+            ellipse(penSX, penSY, 28, 28);
+        }
+        pop();
+    }
+}
+
+// ── Carnation (unchanged) ─────────────────────────────────────────────────────
+function drawCarnation(b) {
+    var stemLen = 160;
+
+    stroke(50, 120, 40); strokeWeight(3.5); noFill();
+    beginShape();
+    curveVertex(0, 0); curveVertex(0, 0);
+    curveVertex(-5, -stemLen * 0.5);
+    curveVertex(0, -stemLen); curveVertex(0, -stemLen);
+    endShape();
+
+    noStroke();
+    var leafAngle = lerp(0.38, 0.68, b);
+    for (var s = -1; s <= 1; s += 2) {
+        push();
+        translate(s * 5, -stemLen * 0.47);
+        rotate(s * leafAngle);
+        fill(55, 135, 45, 220);
+        ellipse(0, 0, 11 + b*6, 44 + b*12);
+        pop();
+    }
+
+    translate(0, -stemLen);
+
+    noStroke();
+    var sepalLen = lerp(22, 14, b);
+    fill(55, 140, 48);
+    for (var i = 0; i < 5; i++) {
+        push(); rotate(TWO_PI * i / 5);
+        ellipse(0, -sepalLen/2, 6, sepalLen);
+        pop();
+    }
+
+    var budA = map(b, 0, 0.45, 255, 0);
+    if (budA > 0) {
+        noStroke();
+        fill(172, 38, 65, budA * 0.88); ellipse(0, -16, 28, 44);
+        fill(205, 53, 80, budA);        ellipse(0, -20, 19, 30);
+        fill(228, 70, 96, budA * 0.8);  ellipse(0, -24, 11, 18);
+    }
+
+    if (b > 0.35) {
+        var gA = map(b, 0.35, 1.0, 0, 20);
+        noStroke();
+        for (var r = 95; r > 0; r -= 13) {
+            fill(255, 155, 182, gA * (1 - r/95));
+            ellipse(0, 0, r*2, r*2);
+        }
+    }
+
+    LAYERS.forEach(function(cfg, li) {
+        var lb = Math.min(1, Math.max(0, map(b, cfg.s, cfg.e, 0, 1)));
+        if (lb <= 0) return;
+        for (var i = 0; i < cfg.n; i++) {
+            push();
+            var spread    = TWO_PI / cfg.n;
+            var baseDir   = spread * i + (li % 2 === 0 ? 0 : spread * 0.5);
+            var closedRot = (i - cfg.n / 2) * (0.28 / cfg.n);
+            var rot = lerp(closedRot, baseDir, lb);
+            rotate(rot);
+            var pLen = lerp(3, cfg.len, lb);
+            var pW   = lerp(2, cfg.w,   lb);
+            var pA   = lerp(0, 255, smoothStep(0, 0.18, lb));
+            fill(cfg.r, cfg.g, cfg.b, pA); noStroke();
+            drawPetal(pLen, pW);
+            pop();
+        }
+    });
+
+    var stA = map(b, 0.65, 1.0, 0, 255);
+    if (stA > 0) {
+        noStroke();
+        for (var i = 0; i < 9; i++) {
+            push(); rotate(TWO_PI * i / 9);
+            fill(255, 200, 55, stA);   ellipse(0, -7,  3, 10);
+            fill(255, 240, 75, stA);   ellipse(0, -12, 4, 4);
+            pop();
+        }
+        fill(255, 228, 95, stA * 0.9);
+        ellipse(0, 0, 9, 9);
+    }
+}
+
+function drawPetal(len, w) {
+    var hw = w * 0.5;
+    beginShape();
+    vertex(0, 0);
+    bezierVertex(-hw*0.9, -len*0.18, -hw,     -len*0.62, 0, -len);
+    bezierVertex( hw,     -len*0.62,  hw*0.9, -len*0.18, 0, 0);
+    endShape(CLOSE);
+    fill(255, 255, 255, 20);
+    beginShape();
+    vertex(-hw*0.12, 0);
+    bezierVertex(-hw*0.38, -len*0.2,  -hw*0.33, -len*0.58, -hw*0.07, -len*0.86);
+    bezierVertex( hw*0.04, -len*0.74,  hw*0.04, -len*0.24,  hw*0.12,  0);
+    endShape(CLOSE);
+}
+
+function d2(a, b) {
+    var dx = a.x - b.x, dy = a.y - b.y;
+    return Math.sqrt(dx*dx + dy*dy);
+}
+function smoothStep(e0, e1, x) {
+    var t = Math.min(1, Math.max(0, (x-e0)/(e1-e0)));
+    return t * t * (3 - 2*t);
+}
+function windowResized() { resizeCanvas(windowWidth, windowHeight); }
+</script>
+</body>
+</html>
